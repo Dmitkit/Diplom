@@ -1,0 +1,10 @@
+.venv
+artifacts
+*.exe
+results*
+*.pdf
+*.md
+*.ipynb
+*.gz
+*.zip
+data*
