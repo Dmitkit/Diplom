@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +36,24 @@ bool g_cross = false;
 
 // true = не считать Oracle (только выбранный stride), для чистых замеров.
 bool g_no_oracle = false;
+
+// --- Новое решение: текстовый гейт + энтропийный guard + структурный поиск ---
+// true = старое поведение (только repeat-голосование), для воспроизведения.
+bool g_legacy = false;
+// Порог guard: repeat-кандидат принимается только если dH >= guard_tau.
+double g_guard_tau = 0.2;
+// Окно для guard (collision-оценка, дёшево).
+std::size_t g_guard_win = 512;
+// Порог структурного поиска: dH >= struct_tau.
+double g_struct_tau = 0.5;
+// Структурный поиск по dH выключен по умолчанию (энтропия != выигрыш LZ4);
+// включается ADAPT_STRUCT=1.
+bool g_struct_enable = false;
+// Доля печатных ASCII-байтов в сэмпле, выше которой страница считается текстом.
+double g_text_frac = 0.85;
+// Окно для оценки dH (смещение и длина).
+std::size_t g_win_off = 1024;
+std::size_t g_win = 2048;
 
 using Clock = std::chrono::steady_clock;
 
@@ -108,9 +127,199 @@ std::uint64_t pair_count(std::uint64_t n) {
     return n < 2 ? 0 : n * (n - 1) / 2;
 }
 
-// Возвращает выбранный stride (0 = без преобразования)
-// и лучшую нормированную оценку.
-int decide_stride(
+// --- Энтропийные оценки и текстовый гейт (дешёвые, без сжатия) ---
+
+// Таблица log2 для целых Counts (0..4096), чтобы не вызывать log2 на каждый байт.
+const double* log2_table() {
+    static double tab[4097];
+    static bool init = false;
+    if (!init) {
+        tab[0] = 0.0;
+        for (int i = 1; i <= 4096; ++i) {
+            tab[i] = std::log2(static_cast<double>(i));
+        }
+        init = true;
+    }
+    return tab;
+}
+
+double entropy_touched(
+    const std::uint32_t* cnt,
+    const unsigned char* touched,
+    int nt,
+    std::uint32_t total
+) {
+    const double* lg = log2_table();
+    double sum_c_log_c = 0.0;
+    for (int t = 0; t < nt; ++t) {
+        const std::uint32_t c = cnt[touched[t]];
+        if (c) {
+            sum_c_log_c += static_cast<double>(c) * lg[c];
+        }
+    }
+    // H = log2(total) - sum(c*log2(c))/total
+    double h = lg[total] -
+               sum_c_log_c / static_cast<double>(total);
+    // Поправка Миллера-Мэдоу на смещение оценки энтропии при малой выборке.
+    if (total > 0) {
+        h += static_cast<double>(nt - 1) /
+             (2.0 * static_cast<double>(total) * 0.6931471805599453);
+    }
+    return h;
+}
+
+// Снижение order-0 энтропии при раскладке окна по полосам stride:
+// dH = H_raw - sum_l (n_l / win) * H(lane). Чем больше, тем полезнее shuffle.
+double dh_window(
+    const char* page,
+    std::size_t size,
+    int stride,
+    std::size_t off,
+    std::size_t win
+) {
+    if (off >= size) {
+        return 0.0;
+    }
+    if (off + win > size) {
+        win = size - off;
+    }
+    if (win < static_cast<std::size_t>(stride) * 2) {
+        return 0.0;
+    }
+
+    std::uint32_t cnt[256] = {0};
+    unsigned char touched[256];
+    int nt = 0;
+
+    for (std::size_t i = 0; i < win; ++i) {
+        const unsigned char b =
+            static_cast<unsigned char>(page[off + i]);
+        if (cnt[b]++ == 0) {
+            touched[nt++] = b;
+        }
+    }
+    const double h_raw =
+        entropy_touched(cnt, touched, nt, static_cast<std::uint32_t>(win));
+    for (int t = 0; t < nt; ++t) {
+        cnt[touched[t]] = 0;
+    }
+
+    double h_lane = 0.0;
+    for (int l = 0; l < stride; ++l) {
+        std::uint32_t n = 0;
+        int ln = 0;
+        for (std::size_t i = static_cast<std::size_t>(l);
+             i < win;
+             i += static_cast<std::size_t>(stride)) {
+            const unsigned char b =
+                static_cast<unsigned char>(page[off + i]);
+            if (cnt[b]++ == 0) {
+                touched[ln++] = b;
+            }
+            ++n;
+        }
+        if (n) {
+            h_lane += (static_cast<double>(n) / static_cast<double>(win)) *
+                      entropy_touched(cnt, touched, ln, n);
+        }
+        for (int t = 0; t < ln; ++t) {
+            cnt[touched[t]] = 0;
+        }
+    }
+
+    return h_raw - h_lane;
+}
+
+// Снижение collision-вероятности (индекс Симпсона) при раскладке по полосам:
+// cheap-аналог dH без логарифмов. raw = sum c(c-1)/(n(n-1)); lane - то же по полосам.
+double collision_reduction(
+    const char* page,
+    std::size_t size,
+    int stride,
+    std::size_t off,
+    std::size_t win
+) {
+    if (off >= size) {
+        return 0.0;
+    }
+    if (off + win > size) {
+        win = size - off;
+    }
+    if (win < static_cast<std::size_t>(stride) * 2 || win < 2) {
+        return 0.0;
+    }
+
+    std::uint32_t cnt[256] = {0};
+    unsigned char touched[256];
+    int nt = 0;
+
+    for (std::size_t i = 0; i < win; ++i) {
+        const unsigned char b =
+            static_cast<unsigned char>(page[off + i]);
+        if (cnt[b]++ == 0) {
+            touched[nt++] = b;
+        }
+    }
+    double raw = 0.0;
+    for (int t = 0; t < nt; ++t) {
+        const double c = static_cast<double>(cnt[touched[t]]);
+        raw += c * (c - 1.0);
+    }
+    raw /= static_cast<double>(win) * static_cast<double>(win - 1);
+    for (int t = 0; t < nt; ++t) {
+        cnt[touched[t]] = 0;
+    }
+
+    double lane = 0.0;
+    for (int l = 0; l < stride; ++l) {
+        std::uint32_t n = 0;
+        int ln = 0;
+        for (std::size_t i = static_cast<std::size_t>(l);
+             i < win;
+             i += static_cast<std::size_t>(stride)) {
+            const unsigned char b =
+                static_cast<unsigned char>(page[off + i]);
+            if (cnt[b]++ == 0) {
+                touched[ln++] = b;
+            }
+            ++n;
+        }
+        if (n > 1) {
+            double s = 0.0;
+            for (int t = 0; t < ln; ++t) {
+                const double c = static_cast<double>(cnt[touched[t]]);
+                s += c * (c - 1.0);
+            }
+            s /= static_cast<double>(n) * static_cast<double>(n - 1);
+            lane += (static_cast<double>(n) / static_cast<double>(win)) * s;
+        }
+        for (int t = 0; t < ln; ++t) {
+            cnt[touched[t]] = 0;
+        }
+    }
+
+    return raw - lane;
+}
+
+// Дешёвый гейт: страница считается текстом, если доля печатных ASCII
+// (плюс \t \n \r) в равномерном сэмпле >= g_text_frac.
+bool looks_text(const char* page, std::size_t size) {
+    std::size_t n = 0;
+    std::size_t printable = 0;
+    for (std::size_t i = 0; i < size; i += 16) {
+        const unsigned char b = static_cast<unsigned char>(page[i]);
+        ++n;
+        if ((b >= 0x20 && b <= 0x7E) || b == 9 || b == 10 || b == 13) {
+            ++printable;
+        }
+    }
+    return n > 0 &&
+           (static_cast<double>(printable) / static_cast<double>(n)) >=
+               g_text_frac;
+}
+
+// Старое решение: только нормированное голосование повторов 4-граммов.
+int decide_repeat(
     const char* page,
     std::size_t size,
     double& best_score
@@ -221,6 +430,57 @@ int decide_stride(
     }
 
     return best;
+}
+
+// Новое решение: текстовый гейт + repeat-кандидат с энтропийным guard
+// + структурный поиск по dH для бинарных страниц.
+int decide_stride(
+    const char* page,
+    std::size_t size,
+    double& best_score
+) {
+    best_score = 0.0;
+
+    if (g_legacy) {
+        return decide_repeat(page, size, best_score);
+    }
+
+    // Дешёвый гейт: текст не структурирован по байтовым полосам -> без преобразования.
+    if (looks_text(page, size)) {
+        return 0;
+    }
+
+    // Бинарная страница: сначала repeat-кандидат, проверенный энтропией.
+    double repeat_score = 0.0;
+    const int rep = decide_repeat(page, size, repeat_score);
+    if (rep != 0) {
+        const double dh =
+            dh_window(page, size, rep, g_win_off, g_guard_win);
+        if (dh >= g_guard_tau) {
+            best_score = repeat_score;
+            return rep;
+        }
+    }
+
+    // Структурный поиск: несколько кандидатов, argmax dH (опционально).
+    if (g_struct_enable) {
+        static const int candidates[] = {2, 4, 8, 16, 24, 28, 32};
+        int best_s = 0;
+        double best_dh = 0.0;
+        for (int s : candidates) {
+            const double dh = dh_window(page, size, s, g_win_off, g_win);
+            if (dh > best_dh) {
+                best_dh = dh;
+                best_s = s;
+            }
+        }
+        if (best_s != 0 && best_dh >= g_struct_tau) {
+            best_score = best_dh;
+            return best_s;
+        }
+    }
+
+    return 0;
 }
 
 struct Strategy {
@@ -704,6 +964,38 @@ int main(int argc, char* argv[]) {
 
     if (const char* v = std::getenv("ADAPT_NO_ORACLE")) {
         g_no_oracle = std::atoi(v) != 0;
+    }
+
+    if (const char* v = std::getenv("ADAPT_LEGACY")) {
+        g_legacy = std::atoi(v) != 0;
+    }
+
+    if (const char* v = std::getenv("ADAPT_GUARD_TAU")) {
+        g_guard_tau = std::atof(v);
+    }
+
+    if (const char* v = std::getenv("ADAPT_STRUCT_TAU")) {
+        g_struct_tau = std::atof(v);
+    }
+
+    if (const char* v = std::getenv("ADAPT_STRUCT")) {
+        g_struct_enable = std::atoi(v) != 0;
+    }
+
+    if (const char* v = std::getenv("ADAPT_TEXT_FRAC")) {
+        g_text_frac = std::atof(v);
+    }
+
+    if (const char* v = std::getenv("ADAPT_WIN")) {
+        g_win = static_cast<std::size_t>(
+            std::max(64, std::min(4096, std::atoi(v)))
+        );
+    }
+
+    if (const char* v = std::getenv("ADAPT_GUARD_WIN")) {
+        g_guard_win = static_cast<std::size_t>(
+            std::max(64, std::min(4096, std::atoi(v)))
+        );
     }
 
     if (argc < 3) {
